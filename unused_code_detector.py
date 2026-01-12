@@ -222,16 +222,17 @@ class DefinitionCollector(ast.NodeVisitor):
     def visit_Assign(self, node: ast.Assign):
         """Обработка оператора присваивания."""
         for target in node.targets:
-            if isinstance(target, ast.Name):
-                # Отслеживаем только переменные на уровне модуля/класса
-                if not self.scope_stack or len(self.scope_stack) == 1:
-                    self._add_definition(target.id, "variable", node.lineno)
-            elif isinstance(target, (ast.Tuple, ast.List)):
-                # Обработка распаковки кортежей/списков
-                for elt in target.elts:
-                    if isinstance(elt, ast.Name):
-                        if not self.scope_stack or len(self.scope_stack) == 1:
-                            self._add_definition(elt.id, "variable", node.lineno)
+            self._visit_target(target, node.lineno)
+
+    def _visit_target(self, target, lineno):
+        """Рекурсивная обработка целей присваивания."""
+        if isinstance(target, ast.Name):
+            # Отслеживаем переменные в любой области видимости
+            self._add_definition(target.id, "variable", lineno)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            # Обработка распаковки кортежей/списков
+            for elt in target.elts:
+                self._visit_target(elt, lineno)
 
     def visit_AnnAssign(self, node: ast.AnnAssign):
         """Обработка аннотированного присваивания."""
@@ -274,6 +275,7 @@ class ReferenceCollector(ast.NodeVisitor):
 
     def __init__(self):
         self.references: Dict[str, List[int]] = {}  # name -> список номеров строк
+        self.scoped_references: Dict[str, Set[str]] = {}  # scope -> множество имен
         self.scope_stack: List[str] = []
         self.has_dynamic_calls = False
         self.has_string_interpolation = False
@@ -291,11 +293,18 @@ class ReferenceCollector(ast.NodeVisitor):
         # Отслеживаем только Load контекст (использование), не Store (присваивание)
         if isinstance(node.ctx, ast.Load):
             self._add_reference(node.id, node.lineno)
+            
+            # Добавляем scoped reference
+            scope = ".".join(self.scope_stack) if self.scope_stack else ""
+            if scope not in self.scoped_references:
+                self.scoped_references[scope] = set()
+            self.scoped_references[scope].add(node.id)
 
     def visit_Attribute(self, node: ast.Attribute):
         """Обработка доступа к атрибуту (например, obj.method)."""
         if isinstance(node.ctx, ast.Load):
             self._add_reference(node.attr, node.lineno)
+        self.visit(node.value)
 
     def visit_Call(self, node: ast.Call):
         """Обработка вызова функции."""
@@ -446,6 +455,7 @@ class CodeAnalyzer:
         self.all_imports: Dict[str, Dict[str, Tuple[int, str]]] = {}  # file -> {name -> (line, module)}
         self.all_definitions: Dict[str, Dict[str, Tuple[str, int, str]]] = {}  # file -> {name -> (type, line, scope)}
         self.all_references: Dict[str, Dict[str, List[int]]] = {}  # file -> {name -> [lines]}
+        self.all_scoped_references: Dict[str, Dict[str, Set[str]]] = {}  # file -> {scope -> {names}}
         self.all_decorators: Dict[str, Dict[str, List[str]]] = {}  # file -> {name -> [decorators]}
         self.file_metadata: Dict[str, dict] = {}  # file -> metadata
 
@@ -548,6 +558,7 @@ class CodeAnalyzer:
             ref_collector = ReferenceCollector()
             ref_collector.visit(tree)
             self.all_references[file_str] = ref_collector.references
+            self.all_scoped_references[file_str] = ref_collector.scoped_references
             self.file_metadata[file_str].update({
                 "has_dynamic_calls": ref_collector.has_dynamic_calls,
                 "has_string_interpolation": ref_collector.has_string_interpolation,
@@ -584,6 +595,7 @@ class CodeAnalyzer:
         imports = self.all_imports.get(file_path, {})
         definitions = self.all_definitions.get(file_path, {})
         references = self.all_references.get(file_path, {})
+        scoped_references = self.all_scoped_references.get(file_path, {})
         decorators = self.all_decorators.get(file_path, {})
 
         # Проверка на __all__ экспорт список
@@ -596,7 +608,7 @@ class CodeAnalyzer:
 
         # 2. Проверка неиспользуемых переменных
         findings.extend(self._check_unused_variables(
-            file_path, definitions, references, global_references, metadata
+            file_path, definitions, metadata, scoped_references
         ))
 
         # 3. Проверка неиспользуемых функций и классов
@@ -605,7 +617,7 @@ class CodeAnalyzer:
         ))
 
         # 4. Проверка неиспользуемых параметров
-        findings.extend(self._check_unused_parameters(file_path, definitions, references))
+        findings.extend(self._check_unused_parameters(file_path, definitions, scoped_references))
 
         return findings
 
@@ -667,8 +679,49 @@ class CodeAnalyzer:
 
         return findings
 
-    def _check_unused_variables(self, file_path: str, definitions: Dict, references: Dict,
-                               global_references: Dict, metadata: dict) -> List[UnusedCodeResult]:
+    def _is_used_in_scope(self, name: str, definition_scope: str,
+                         scoped_references: Dict[str, Set[str]],
+                         definitions: Dict) -> bool:
+        """
+        Проверить, используется ли имя в области видимости определения или дочерних областях.
+        Учитывает shadowing (перекрытие имен).
+        """
+        for ref_scope, refs in scoped_references.items():
+            # Проверяем, является ли ref_scope потомком definition_scope
+            if definition_scope == "":
+                is_descendant = True
+            elif ref_scope == definition_scope:
+                is_descendant = True
+            else:
+                is_descendant = ref_scope.startswith(definition_scope + ".")
+            
+            if not is_descendant:
+                continue
+
+            if name in refs:
+                # Нашли использование. Проверяем shadowing.
+                shadowed = False
+                curr = ref_scope
+                while curr != definition_scope:
+                    # Проверяем определение в текущей области
+                    full_def_name = f"{curr}.{name}" if curr else name
+                    if full_def_name in definitions:
+                        shadowed = True
+                        break
+                    
+                    if "." in curr:
+                        curr = curr.rsplit(".", 1)[0]
+                    else:
+                        curr = ""
+                        if curr == definition_scope: # Обработка случая выхода в корень
+                            break
+                
+                if not shadowed:
+                    return True
+        return False
+
+    def _check_unused_variables(self, file_path: str, definitions: Dict, metadata: dict,
+                               scoped_references: Dict[str, Set[str]]) -> List[UnusedCodeResult]:
         """Проверить неиспользуемые переменные."""
         findings = []
 
@@ -677,13 +730,10 @@ class CodeAnalyzer:
                 continue
 
             base_name = name.split(".")[-1]
-            is_referenced = base_name in references or base_name in global_references
+            
+            is_referenced = self._is_used_in_scope(base_name, scope, scoped_references, definitions)
 
             if not is_referenced:
-                # Пропуск, если переменная используется на той же строке
-                if line_no in references.get(base_name, []):
-                    continue
-
                 # Проверка на динамические вызовы
                 if metadata.get("has_dynamic_calls", False):
                     findings.append(UnusedCodeResult(
@@ -758,7 +808,7 @@ class CodeAnalyzer:
         return findings
 
     def _check_unused_parameters(self, file_path: str, definitions: Dict,
-                                references: Dict) -> List[UnusedCodeResult]:
+                                scoped_references: Dict[str, Set[str]]) -> List[UnusedCodeResult]:
         """Проверить неиспользуемые параметры функций."""
         findings = []
 
@@ -774,11 +824,8 @@ class CodeAnalyzer:
             if param_name.startswith("_"):
                 continue
 
-            # Проверка использования параметра в теле функции
-            is_used, has_varargs = self._check_parameter_usage(file_path, func_scope, param_name)
-
-            if has_varargs:
-                continue  # Пропуск, если функция имеет *args или **kwargs
+            # Проверка использования параметра
+            is_used = self._is_used_in_scope(param_name, func_scope, scoped_references, definitions)
 
             if not is_used:
                 display_func_name = func_scope.split(".")[-1] if "." in func_scope else func_scope
@@ -790,39 +837,6 @@ class CodeAnalyzer:
 
         return findings
 
-    def _check_parameter_usage(self, file_path: str, func_scope: str, param_name: str) -> Tuple[bool, bool]:
-        """Проверить, используется ли параметр в теле функции."""
-        is_used = False
-        has_varargs = False
-
-        try:
-            source_file = Path(file_path)
-            if source_file.exists():
-                source = source_file.read_text(encoding="utf-8-sig")
-                tree = ast.parse(source, filename=file_path)
-
-                # Поиск функции и проверка использования параметра
-                for node in ast.walk(tree):
-                    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                        func_name = func_scope.split(".")[-1] if "." in func_scope else func_scope
-                        if node.name == func_name:
-                            # Проверка на *args и **kwargs
-                            if node.args.vararg or node.args.kwarg:
-                                has_varargs = True
-
-                            # Проверка использования параметра в теле функции
-                            for body_node in ast.walk(node):
-                                if isinstance(body_node, ast.Name):
-                                    if body_node.id == param_name and isinstance(body_node.ctx, ast.Load):
-                                        is_used = True
-                                        break
-                            if is_used:
-                                break
-        except Exception:
-            # Fallback: проверка по ссылкам
-            pass
-
-        return is_used, has_varargs
 
 
 # ============================================================================
